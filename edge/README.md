@@ -14,13 +14,29 @@ kiosk_agent.py --medikiosk/K-01/result--> local Mosquitto --> edge_service.py --
 | `visit_recorder.py` | agent values -> model inputs (HR = BP pulse, finger as fallback; RR only if CONFIRMED/ESTIMATE) |
 | `classifier.py`, `features.py`, `medikiosk_model.joblib`, `medikiosk_config.json` | the model (logistic regression + squared terms) |
 | `edge_db.py`, `schema.sql` | SQLite (WAL, synchronous=FULL, outbox written in the same transaction as the result) |
-| `sync_worker.py` | sends outbox rows, highest urgency first then oldest, marks synced only on ack |
-| `qr_login.py` | verifies signed, single-use QR tokens (not yet wired to the login screen) |
+| `sync_worker.py` | sends outbox rows, highest urgency first then oldest, marks synced only on ack. Also keeps the patient list up to date (below) |
+| `patient_auth.py` | **offline QR login**: the Pi answers `auth/req` from its own patient list (`patients_cache`), and downloads the changed patients from the cloud every 60 s |
+| `test_patient_auth.py` | tests for the offline QR login (runs on Windows and the Pi) |
+| `qr_login.py` | verifies signed, single-use QR tokens (not used; kept as possible future work) |
 | `show_db.py` | read-only viewer of what is saved and waiting |
 | `fake_backend.py` | stand-in backend for testing |
 
 The urgency tier is stored and sent to the backend only. It is **not** published on the local broker
 the kiosk screen listens to. The screen only gets `medikiosk/K-01/edge/assessment` (saved / redo, no tier).
+
+## Offline QR login (panel item 4)
+
+```
+cloud backend  --GET /api/kiosk/patients?since=... (every 60 s)-->  sync_worker.py --> SQLite patients_cache
+kiosk screen   --medikiosk/K-01/auth/req {reqId, qrToken, ts}---->  edge_service.py (reads patients_cache)
+               <--medikiosk/K-01/auth/res {reqId, ok, patient{id,name} | reason}--
+```
+- The Pi decides every login itself, with or without internet. Each attempt is written to `auth_log`.
+- Only the SHA-256 of each QR code is stored (`patient_auth.qr_hash`), which must match the backend's `qr_hash()`.
+- `reason` is `unknown_code`, `inactive` (deactivated/deleted in the cloud), `not_ready` (no sync yet) or `bad_request`.
+- The list is never emptied: no internet or an empty reply leaves it as it is.
+- Needs `MEDIKIOSK_API_URL` and `MEDIKIOSK_KIOSK_KEY` in `/etc/medikiosk/sync.env` (see `sync.env.example`).
+- Known limit: a patient deactivated, deleted or given a new QR code while the kiosk is offline keeps the old status until the next sync.
 
 ## Install on the Pi
 ```

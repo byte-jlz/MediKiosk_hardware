@@ -182,6 +182,61 @@ def queue_depth(conn):
     return {r["status"]: r["n"] for r in conn.execute("SELECT status, COUNT(*) n FROM outbox GROUP BY status")}
 
 
+# ---------- the kiosk's patient list (offline QR login) ----------
+LAST_PATIENT_SYNC = "patients_last_sync"      # kiosk_meta key: the cloud's server_time of the last sync
+
+
+def get_meta(conn, key, default=None):
+    row = conn.execute("SELECT value FROM kiosk_meta WHERE key=?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def apply_patient_sync(conn, patients, deleted, server_time):
+    """Save one reply of the cloud's GET /api/kiosk/patients, all in ONE transaction:
+    either every change and the new "last sync" time are saved, or nothing is (power cut).
+    Only adds, updates and deactivates - it never deletes a row, so an empty reply changes nothing.
+    Returns (number updated, number deactivated)."""
+    now = utc_now()
+    n_up = n_del = 0
+    with _Tx(conn):
+        for p in patients:
+            pid = str(p.get("id") or "").strip()
+            if not pid:
+                continue
+            conn.execute("""INSERT INTO patients_cache(patient_id, display_name, qr_hash, active, updated_at, synced_at)
+                            VALUES(?,?,?,?,?,?)
+                            ON CONFLICT(patient_id) DO UPDATE SET display_name=excluded.display_name,
+                              qr_hash=excluded.qr_hash, active=excluded.active,
+                              updated_at=excluded.updated_at, synced_at=excluded.synced_at""",
+                         (pid, str(p.get("first_name") or ""), (p.get("qr_hash") or "").strip().lower() or None,
+                          1 if p.get("active", True) else 0, p.get("updated_at"), now))
+            n_up += 1
+        for d in deleted:
+            pid = str((d.get("id") if isinstance(d, dict) else d) or "").strip()
+            if pid:
+                n_del += conn.execute("UPDATE patients_cache SET active=0, synced_at=? WHERE patient_id=?",
+                                      (now, pid)).rowcount
+        if server_time:
+            conn.execute("INSERT INTO kiosk_meta(key, value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                         (LAST_PATIENT_SYNC, str(server_time)))
+    return n_up, n_del
+
+
+def find_patient_by_hash(conn, qr_hash):
+    """The patient with this QR hash (an active one first, if two ever share it), or None."""
+    return conn.execute("SELECT * FROM patients_cache WHERE qr_hash=? ORDER BY active DESC LIMIT 1",
+                        (qr_hash,)).fetchone()
+
+
+def patient_count(conn):
+    return conn.execute("SELECT COUNT(*) FROM patients_cache").fetchone()[0]
+
+
+def log_auth(conn, result, patient_id=None):
+    with _Tx(conn):
+        conn.execute("INSERT INTO auth_log(at, result, patient_id) VALUES(?,?,?)", (utc_now(), result, patient_id))
+
+
 def purge(conn, retention_days=7):
     """Delete data older than the retention window, but only once it has been synced."""
     cutoff = utc_now(-retention_days * 86400)
