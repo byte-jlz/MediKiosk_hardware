@@ -20,16 +20,21 @@
 #
 # Options:  -Fast        fake readings take seconds instead of the real time
 #           -KeepData    stop the windows but do NOT delete anything
+#           -FakeCloud   also open sim\fake_cloud.py: a stand-in cloud with demo patients, so QR login
+#                        (checked by the edge, from its own patient list) can be tried before the real
+#                        backend has GET /api/kiosk/patients. Type 'list' in its window to see the codes.
 #
 # One-time: register kiosk K-SIM in the staff console; add an EMQX login K-SIM;
 #           in medi-kiosk-frontend\.env set  VITE_KIOSK_ID=K-SIM
 # =====================================================================
-param([switch]$Fast, [switch]$KeepData)
+param([switch]$Fast, [switch]$KeepData, [switch]$FakeCloud)
 
 $ErrorActionPreference = "Stop"
 $Kiosk  = "K-SIM"
 $HW     = Split-Path -Parent $PSScriptRoot                     # ...\MediKiosk_hardware
-$FE     = Join-Path $env:USERPROFILE "Desktop\medi-kiosk-frontend"
+# the kiosk website: the medi-kiosk-frontend folder NEXT TO MediKiosk_hardware (wherever the two are)
+$FE     = Join-Path (Split-Path -Parent $HW) "medi-kiosk-frontend"
+if (-not (Test-Path $FE)) { $FE = Join-Path $env:USERPROFILE "Desktop\medi-kiosk-frontend" }   # older layout
 $SimDir = Join-Path $env:USERPROFILE "medikiosk-sim"
 $Py     = Join-Path $HW "venv\Scripts\python.exe"
 $MosquittoExe  = "C:\Program Files\mosquitto\mosquitto.exe"
@@ -80,6 +85,17 @@ if ($brokerHost) {
     $startSender = $true
 }
 
+# -FakeCloud: the patient list for QR login comes from sim\fake_cloud.py on this laptop. The Sender runs
+# (it downloads that list); without an EMQX address its visit uploads go to the local Mosquitto, where
+# nobody acks them, so the visits simply stay on the laptop - same as without the Sender.
+if ($FakeCloud) {
+    $env:MEDIKIOSK_API_URL = "http://127.0.0.1:8799"
+    $env:MEDIKIOSK_KIOSK_KEY = "sim-kiosk-key"
+    $startSender = $true
+} else {
+    Remove-Item Env:MEDIKIOSK_API_URL, Env:MEDIKIOSK_KIOSK_KEY -ErrorAction SilentlyContinue
+}
+
 # ---------------- open the windows
 $procs = @()
 function Open-Window($title, $workDir, $command) {
@@ -101,9 +117,14 @@ if ($listening -contains 1883) {
 
 Open-Window "1 Agent (SIMULATED sensors, $Kiosk)" $HW "& '$Py' agent\kiosk_agent.py"
 Start-Sleep -Seconds 3
+if ($FakeCloud) {
+    Open-Window "Fake cloud (patients for QR login)" $HW "& '$Py' sim\fake_cloud.py"
+    Start-Sleep -Seconds 1
+}
 Open-Window "2 Edge ($Kiosk)" $HW "& '$Py' edge\edge_service.py edge\edge_config.sim.json"
 if ($startSender) {
-    Open-Window "3 Sender ($Kiosk -> EMQX)" $HW "& '$Py' edge\sync_worker.py edge\edge_config.sim.json"
+    $to = @(); if ($brokerHost) { $to += "EMQX" }; if ($FakeCloud) { $to += "patients from fake cloud" }
+    Open-Window "3 Sender ($Kiosk -> $($to -join ', '))" $HW "& '$Py' edge\sync_worker.py edge\edge_config.sim.json"
 } else {
     Say "3 Sender NOT started (no EMQX address) - visits stay in $SimDir"
 }
@@ -116,6 +137,7 @@ Remove-Item Env:MEDIKIOSK_BROKER_PASSWORD -ErrorAction SilentlyContinue
 Say ""
 Say "SIMULATION RUNNING as kiosk $Kiosk - open http://localhost:5173/kiosk"
 Say "Data goes to $SimDir (and to the staff dashboard as $Kiosk if the Sender runs)."
+if ($FakeCloud) { Say "QR login: type 'list' in the Fake cloud window to see each patient's code (ready within ~60 s)." }
 Say ""
 Read-Host "[start_sim] press Enter here to STOP the simulation" | Out-Null
 
