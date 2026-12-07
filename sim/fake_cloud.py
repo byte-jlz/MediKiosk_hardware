@@ -19,6 +19,13 @@ Commands (type them in this window):
 
 It only answers this laptop (127.0.0.1) and only the simulation's key. Nothing is saved: every start
 begins with the same demo patients. The real backend is never contacted.
+
+    python sim\\fake_cloud.py --from-mongo     (start_sim.ps1 -FromMongo)
+
+REAL patients instead of the demo ones, READ-ONLY from MongoDB (see mongo_patients.py): your phone's
+real QR code works on the simulated kiosk. Nothing is ever written to MongoDB, so the patient commands
+are off - change patients in the staff console. 'list' and 'offline' / 'online' still work. With no
+internet, the kiosk can't sync, but logins keep working from the list it already downloaded.
 """
 import hashlib, json, secrets, sys, threading
 from datetime import datetime, timezone
@@ -32,6 +39,9 @@ lock = threading.Lock()
 patients = {}                  # id -> {id, first_name, code, active, updated_at}
 deleted = {}                   # id -> deleted_at
 online = True
+mongo_db = None                # set by --from-mongo: read the real patients (read-only) instead
+mongo_seen = {}                # --from-mongo: id -> first name, every patient read so far (to notice deletions)
+mongo_last = []                # --from-mongo: the last list read
 
 
 def now():
@@ -87,6 +97,8 @@ class Handler(BaseHTTPRequestHandler):
             print(f"\n  [cloud] refused kiosk {self.headers.get('X-Kiosk-Id')}: wrong key\n> ", end="", flush=True)
             self.send_response(401); self.end_headers(); return
         since = parse_qs(u.query).get("since", [None])[0]
+        if mongo_db is not None:
+            return self.answer_from_mongo()
         with lock:
             server_time = now()                 # read BEFORE choosing what to send (no change can be missed)
             out = [{"id": p["id"], "first_name": p["first_name"], "qr_hash": qr_hash(p["code"]),
@@ -96,7 +108,34 @@ class Handler(BaseHTTPRequestHandler):
         if out or gone or not since:
             what = "the whole list" if not since else f"{len(out)} changed, {len(gone)} deleted"
             print(f"\n  [cloud] kiosk {self.headers.get('X-Kiosk-Id')} synced: {what}\n> ", end="", flush=True)
-        data = json.dumps({"server_time": server_time, "patients": out, "deleted": gone}).encode()
+        self.send_json({"server_time": server_time, "patients": out, "deleted": gone})
+
+    def answer_from_mongo(self):
+        """The whole real list every time (READ-ONLY find). MongoDB unreachable = answer like no internet."""
+        import mongo_patients
+        global mongo_last
+        server_time = now()
+        try:
+            out = mongo_patients.read_all(mongo_db)
+        except Exception as e:
+            print(f"\n  [cloud] MongoDB unreachable ({type(e).__name__}) - the kiosk keeps its saved list\n> ",
+                  end="", flush=True)
+            self.close_connection = True
+            self.connection.close()
+            return
+        with lock:
+            ids = {p["id"] for p in out}
+            gone = [{"id": i, "deleted_at": server_time} for i in mongo_seen if i not in ids]
+            for p in out:
+                mongo_seen[p["id"]] = p["first_name"]
+            mongo_last = out
+        print(f"\n  [cloud] kiosk {self.headers.get('X-Kiosk-Id')} synced: {len(out)} real patient(s) from MongoDB "
+              f"({sum(p['active'] for p in out)} active){f', {len(gone)} no longer there' if gone else ''}\n> ",
+              end="", flush=True)
+        self.send_json({"server_time": server_time, "patients": out, "deleted": gone})
+
+    def send_json(self, body):
+        data = json.dumps(body).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
@@ -105,6 +144,13 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def show_list():
+    if mongo_db is not None:
+        print(f"  REAL patients from MongoDB (read-only), as of the kiosk's last sync: {len(mongo_last)}")
+        for p in mongo_last:
+            print(f"  {p['first_name'] or '(no first name)':<20} {'active' if p['active'] else 'INACTIVE'}")
+        print("  Log in with the QR code from the MediKiosk phone app.")
+        print(f"  cloud is {'ONLINE' if online else 'OFFLINE (no internet)'}")
+        return
     print(f"  {'patient':<10} {'type this code on the kiosk':<40} status")
     for p in patients.values():
         print(f"  {p['first_name']:<10} {p['code']:<40} {'active' if p['active'] else 'DEACTIVATED'}")
@@ -114,7 +160,20 @@ def show_list():
 
 
 def main():
-    global online
+    global online, mongo_db
+    if "--from-mongo" in sys.argv:
+        import mongo_patients
+        print("REAL PATIENTS, READ-ONLY from MongoDB (nothing is ever written to it).")
+        try:
+            mongo_db = mongo_patients.connect()
+        except Exception as e:
+            sys.exit(f"cannot open MongoDB ({type(e).__name__}: {e}).\nThe FIRST sync needs internet: connect, "
+                     "start again, wait for 'synced', THEN turn the internet off.")
+        try:
+            first = mongo_patients.read_all(mongo_db)
+            print(f"MongoDB OK: {len(first)} patient(s) with a QR code.\n")
+        except Exception as e:
+            print(f"MongoDB not reachable yet ({type(e).__name__}: {e}) - will try again at each kiosk sync.\n")
     try:
         server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     except OSError:
@@ -134,6 +193,8 @@ def main():
             break
         elif cmd == "list":
             show_list()
+        elif mongo_db is not None and cmd in ("add", "deactivate", "activate", "delete", "newqr"):
+            print("  read-only: real patients are never changed from here - use the staff console")
         elif cmd == "add" and arg:
             p = put(arg.strip())
             print(f"  added {p['first_name']} - code {p['code']} (can log in after the next sync)")

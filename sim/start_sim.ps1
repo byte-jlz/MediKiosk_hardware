@@ -23,11 +23,16 @@
 #           -FakeCloud   also open sim\fake_cloud.py: a stand-in cloud with demo patients, so QR login
 #                        (checked by the edge, from its own patient list) can be tried before the real
 #                        backend has GET /api/kiosk/patients. Type 'list' in its window to see the codes.
+#           -FromMongo   like -FakeCloud, but with the REAL patients, read-only from MongoDB, so the
+#                        phone app's QR code works. Its window asks for the connection string (hidden,
+#                        never saved). Nothing is ever written to MongoDB. Skip the EMQX question, so
+#                        the simulated visits stay on this laptop.
 #
 # One-time: register kiosk K-SIM in the staff console; add an EMQX login K-SIM;
 #           in medi-kiosk-frontend\.env set  VITE_KIOSK_ID=K-SIM
 # =====================================================================
-param([switch]$Fast, [switch]$KeepData, [switch]$FakeCloud)
+param([switch]$Fast, [switch]$KeepData, [switch]$FakeCloud, [switch]$FromMongo)
+if ($FromMongo) { $FakeCloud = $true }
 
 $ErrorActionPreference = "Stop"
 $Kiosk  = "K-SIM"
@@ -96,6 +101,19 @@ if ($FakeCloud) {
     Remove-Item Env:MEDIKIOSK_API_URL, Env:MEDIKIOSK_KIOSK_KEY -ErrorAction SilentlyContinue
 }
 
+# -FromMongo: ask for the connection string HERE (this prompt accepts paste; it is hidden and never saved).
+# Only the Fake cloud window gets it, and it is removed from this window right after (see below), so
+# no other window - and NOT sim_cleanup.py at the end - can use it.
+$mongoUri = $null; $mongoDb = $null
+if ($FromMongo) {
+    Say "MongoDB for the REAL patients (read-only) - paste the connection string (mongodb+srv://...)"
+    $secMongo = Read-Host "  MongoDB connection string (hidden)" -AsSecureString
+    $mongoUri = [System.Net.NetworkCredential]::new("", $secMongo).Password.Trim()
+    if (-not $mongoUri) { Stop-Sim "no connection string given - run again and paste it (right-click or Ctrl+V), then Enter" }
+    $mongoDb = (Read-Host "  database name [db-test]").Trim()
+    if (-not $mongoDb) { $mongoDb = "db-test" }
+}
+
 # ---------------- open the windows
 $procs = @()
 function Open-Window($title, $workDir, $command) {
@@ -117,7 +135,14 @@ if ($listening -contains 1883) {
 
 Open-Window "1 Agent (SIMULATED sensors, $Kiosk)" $HW "& '$Py' agent\kiosk_agent.py"
 Start-Sleep -Seconds 3
-if ($FakeCloud) {
+if ($FromMongo) {
+    $env:MONGO_URI = $mongoUri; $env:MONGO_DB = $mongoDb                  # only for the window opened next
+    Open-Window "Fake cloud (REAL patients, read-only from MongoDB)" $HW "& '$Py' sim\fake_cloud.py --from-mongo"
+    Remove-Item Env:MONGO_URI, Env:MONGO_DB -ErrorAction SilentlyContinue  # the other windows never get it
+    $mongoUri = $null; $secMongo = $null
+    Say "QR login works after the Fake cloud window says 'synced' (the first sync needs internet)"
+    Start-Sleep -Seconds 1
+} elseif ($FakeCloud) {
     Open-Window "Fake cloud (patients for QR login)" $HW "& '$Py' sim\fake_cloud.py"
     Start-Sleep -Seconds 1
 }
@@ -137,7 +162,8 @@ Remove-Item Env:MEDIKIOSK_BROKER_PASSWORD -ErrorAction SilentlyContinue
 Say ""
 Say "SIMULATION RUNNING as kiosk $Kiosk - open http://localhost:5173/kiosk"
 Say "Data goes to $SimDir (and to the staff dashboard as $Kiosk if the Sender runs)."
-if ($FakeCloud) { Say "QR login: type 'list' in the Fake cloud window to see each patient's code (ready within ~60 s)." }
+if ($FromMongo) { Say "QR login: use the phone app's QR code. Turn the internet off only AFTER the Fake cloud says 'synced'." }
+elseif ($FakeCloud) { Say "QR login: type 'list' in the Fake cloud window to see each patient's code (ready within ~60 s)." }
 Say ""
 Read-Host "[start_sim] press Enter here to STOP the simulation" | Out-Null
 
