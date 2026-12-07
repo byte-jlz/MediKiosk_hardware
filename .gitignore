@@ -24,3 +24,9 @@ edge/emqx_demo.db*
 
 # Claude's scratch files - never commit
 Claude outputs/
+
+# this kiosk's own calibration - never commit (a pull could overwrite or delete it)
+# new install: copy the *.example.json files once (see hardware/measurements.py)
+hardware/calibration.json
+hardware/bp_cam_settings.json
+hardware/bp_cam_settings.backup.json

@@ -205,7 +205,9 @@ TRIM = 0.1               # trimmed average: drop the lowest/highest 10% of sampl
 # kiosk's Developer options screen (developer PIN),
 # loaded here on every start, so sensor_test.py AND the kiosk agent use it.
 # (The load cell is different: its factor lives in the ESP32's flash.)
-# Commit it to git like any other file so the Pi gets it with git pull.
+# It is NOT in git (Dec 2026): each kiosk keeps its own, and no pull can overwrite or delete it.
+# New install: cp hardware/calibration.example.json hardware/calibration.json
+#   (and bp_cam_settings.example.json -> bp_cam_settings.json for the BP camera).
 # Delete it to go back to the numbers above. Restart the kiosk agent after calibrating.
 # =====================================================================
 CALIBRATION_FILE = os.path.join(HW_DIR, "calibration.json")
