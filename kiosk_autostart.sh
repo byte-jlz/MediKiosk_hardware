@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # =====================================================================
 # kiosk_autostart.sh - what the Pi does by itself after every boot:
-#   1. update_kiosk.sh   get the newest kiosk-stable code from GitHub (if there is any)
-#   2. start_kiosk.sh    open the 5 program windows (Agent, Edge, Sender, Backup, Website)
-#   3. open the kiosk page full screen (Chromium kiosk mode) once the website answers
+#   1. start_kiosk.sh    open the 5 program windows (Agent, Edge, Sender, Backup, Website)
+#   2. open the kiosk page full screen (Chromium kiosk mode) once the website answers
+#
+# NO automatic update at boot (removed Dec 2026): the kiosk keeps exactly the code it has.
+# To update on purpose (newest kiosk-stable from GitHub, never overwrites files edited on the Pi):
+#   bash ~/Desktop/MediKiosk_hardware/update_kiosk.sh
 #
 # Log of every boot:   ~/medikiosk-logs/autostart.log
 #
@@ -16,8 +19,8 @@
 #
 # Leave the kiosk page: plug in a keyboard and press Alt+F4.
 # =====================================================================
-# Everything runs inside main() so bash reads the whole file first:
-# update_kiosk.sh may replace this very file with a newer version while it runs.
+# Everything runs inside main() so bash reads the whole file first
+# (a hand-run update_kiosk.sh may replace this very file).
 
 main() {
   local HW="$HOME/Desktop/MediKiosk_hardware"
@@ -29,8 +32,6 @@ main() {
   echo "==== boot $(date '+%Y-%m-%d %H:%M:%S') ===="
 
   sleep 15   # let the desktop, the USB devices (webcams, scale ESP32) and the Wi-Fi settle
-
-  bash "$HW/update_kiosk.sh"
 
   if ! bash "$HW/start_kiosk.sh"; then
     echo "[autostart] start_kiosk.sh STOPPED (reason above) - showing this log on the screen"
