@@ -33,7 +33,7 @@ $FE     = Join-Path $env:USERPROFILE "Desktop\medi-kiosk-frontend"
 $SimDir = Join-Path $env:USERPROFILE "medikiosk-sim"
 $Py     = Join-Path $HW "venv\Scripts\python.exe"
 $MosquittoExe  = "C:\Program Files\mosquitto\mosquitto.exe"
-$MosquittoConf = Join-Path $FE "backend\mosquitto\medikiosk.conf"
+$MosquittoConf = Join-Path $FE "mosquitto\medikiosk.conf"
 
 function Say($msg) { Write-Host "[start_sim] $msg" }
 function Stop-Sim($msg) { Write-Host "[start_sim] $msg" -ForegroundColor Red; exit 1 }

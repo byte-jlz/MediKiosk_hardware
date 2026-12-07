@@ -28,7 +28,7 @@ python agent/kiosk_agent.py
 ```
 
 You need a broker running first (Mosquitto, with the config in the frontend
-repo: `backend/mosquitto/medikiosk.conf`, which has port 1883 for Python and
+repo: `mosquitto/medikiosk.conf`, which has port 1883 for Python and
 9001 for browsers).
 
 Try it without the frontend, from a second terminal:

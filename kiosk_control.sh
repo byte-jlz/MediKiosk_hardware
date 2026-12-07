@@ -57,7 +57,6 @@ stop_programs() {
   for p in "${PROGRAMS[@]}"; do pkill -9 -f -- "$p" && say "had to force-stop $p"; done
   # their windows now say "press Enter to close" - close them (only OUR windows: start_kiosk.sh's titles)
   pkill -f -- "echo '=== [0-9] [A-Za-z]+ ===';" 2>/dev/null
-  pkill -f -- "echo '=== Old local backend ===';" 2>/dev/null
   say "kiosk programs stopped"
 }
 

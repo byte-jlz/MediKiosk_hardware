@@ -14,8 +14,6 @@
 #
 # Options:
 #   --browser              also open the kiosk page full screen in Chromium
-#   --with-local-backend   also start the OLD local backend (mediKiosk_Frontend/backend).
-#                          The kiosk does not use it any more - only for old tests.
 #
 # Stop a program: Ctrl+C in its window. Stop everything: close the windows.
 # =====================================================================
@@ -26,12 +24,10 @@ SYNC_ENV="/etc/medikiosk/sync.env"
 LOG_DIR="$HOME/medikiosk-logs"
 
 OPEN_BROWSER=0
-LOCAL_BACKEND=0
 for arg in "$@"; do
   case "$arg" in
     --browser) OPEN_BROWSER=1 ;;
-    --with-local-backend) LOCAL_BACKEND=1 ;;
-    -h|--help) sed -n 2,22p "$0"; exit 0 ;;
+    -h|--help) sed -n 2,19p "$0"; exit 0 ;;
     *) echo "unknown option: $arg (use --help)"; exit 1 ;;
   esac
 done
@@ -113,11 +109,6 @@ fi
 
 say "4/5 backup recorder (~/medikiosk-backup)"
 open_window "4 Backup" "$VENV && python3 agent/save_readings.py"
-
-if [ "$LOCAL_BACKEND" = 1 ]; then
-  say "+   old local backend (--with-local-backend)"
-  open_window "Old local backend" "cd '$FE/backend' && source .venv/bin/activate && python -m uvicorn app.main:app --host 0.0.0.0 --port 8000"
-fi
 
 say "5/5 website"
 open_window "5 Website" "cd '$FE' && npm run dev"
