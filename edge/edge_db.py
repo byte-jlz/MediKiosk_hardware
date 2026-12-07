@@ -222,6 +222,27 @@ def apply_patient_sync(conn, patients, deleted, server_time):
     return n_up, n_del
 
 
+def remember_patient(conn, patient_id, display_name, qr_hash):
+    """The CLOUD just accepted this patient's QR at this kiosk (online login): keep them in the list,
+    so the same code also works here without internet. Does NOT touch the "last sync" time, so the
+    regular list sync (GET /api/kiosk/patients) still gets every change."""
+    now = utc_now()
+    with _Tx(conn):
+        conn.execute("""INSERT INTO patients_cache(patient_id, display_name, qr_hash, active, updated_at, synced_at)
+                        VALUES(?,?,?,1,?,?)
+                        ON CONFLICT(patient_id) DO UPDATE SET display_name=excluded.display_name,
+                          qr_hash=excluded.qr_hash, active=1, synced_at=excluded.synced_at""",
+                     (patient_id, display_name, qr_hash, now, now))
+
+
+def forget_qr(conn, qr_hash):
+    """The CLOUD refused this QR (unknown, replaced or deactivated): it stops working here offline too.
+    Returns how many saved patients had it."""
+    with _Tx(conn):
+        return conn.execute("UPDATE patients_cache SET active=0, synced_at=? WHERE qr_hash=? AND active=1",
+                            (utc_now(), qr_hash)).rowcount
+
+
 def find_patient_by_hash(conn, qr_hash):
     """The patient with this QR hash (an active one first, if two ever share it), or None."""
     return conn.execute("SELECT * FROM patients_cache WHERE qr_hash=? ORDER BY active DESC LIMIT 1",

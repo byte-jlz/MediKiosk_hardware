@@ -17,6 +17,9 @@ It also answers QR logins from the kiosk's own patient list (works without inter
     kiosk screen --medikiosk/K-01/auth/req {reqId, qrToken}--> edge_service.py --> patients_cache
                  <--medikiosk/K-01/auth/res {reqId, ok, patient | reason}--
 (the list is kept up to date by sync_worker.py; see patient_auth.py)
+The kiosk screen asks the CLOUD first when it can; it then tells the edge what the cloud said, so a
+patient who logged in online once also works offline (and a code the cloud refuses stops working here):
+    kiosk screen --medikiosk/K-01/auth/remember {ok, qrToken, patient?}--> edge_service.py --> patients_cache
 
 Run:  python3 edge_service.py [edge_config.json]
 """
@@ -58,6 +61,7 @@ class EdgeService:
         self.t_status = f"medikiosk/{self.kiosk}/edge/status"
         self.t_auth_req = f"medikiosk/{self.kiosk}/auth/req"
         self.t_auth_res = f"medikiosk/{self.kiosk}/auth/res"
+        self.t_auth_remember = f"medikiosk/{self.kiosk}/auth/remember"
         self.recorder = VisitRecorder(cfg)                    # loads the ML model once
         self.conn = edge_db.connect(cfg["db_path"])           # used by the worker thread only
         self.inbox = queue.Queue()
@@ -79,6 +83,7 @@ class EdgeService:
         client.subscribe(self.t_result, qos=1)
         # QoS 0: a login request is never kept for later - if we were down, the kiosk screen already gave up
         client.subscribe(self.t_auth_req, qos=0)
+        client.subscribe(self.t_auth_remember, qos=1)          # the cloud's answer to an online login
         client.publish(self.t_status, json.dumps({"online": True, "model": self.cfg["model_version"]}), qos=1, retain=True)
         log(f"connected to {self.b['host']}:{self.b['port']} - listening on {self.t_result} and {self.t_auth_req}")
 
@@ -100,6 +105,16 @@ class EdgeService:
         out = patient_auth.check_login(self.conn, r.get("qrToken"))
         log(f"QR login: {'OK ' + out['patient']['id'] if out['ok'] else 'refused (' + out['reason'] + ')'}")
         self.client.publish(self.t_auth_res, json.dumps({"reqId": req_id, **out, "ts": round(time.time(), 3)}), qos=0)
+
+    # ---- the cloud's answer to an online login (sent by the kiosk screen) ----
+    def handle_remember(self, raw):
+        try:
+            msg = json.loads(raw)
+        except ValueError:
+            log("ignored a cloud login answer that is not JSON"); return
+        line = patient_auth.remember_cloud_answer(self.conn, msg)
+        if line:
+            log(line)
 
     # ---- one agent result message ----
     def handle(self, raw):
@@ -156,6 +171,8 @@ class EdgeService:
             try:
                 if topic == self.t_auth_req:
                     self.handle_auth(raw)
+                elif topic == self.t_auth_remember:
+                    self.handle_remember(raw)
                 else:
                     self.handle(raw)
             except Exception:

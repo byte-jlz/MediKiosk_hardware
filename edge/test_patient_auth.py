@@ -155,6 +155,31 @@ try:
     except (urllib.error.URLError, OSError): check("no internet: sync fails without changing anything", edge_db.patient_count(conn) == before)
     conn.close()
 
+    # ---- 3b. online login remembered for offline login (auth/remember) ----
+    conn = edge_db.connect(str(TMP / "remember.db"))
+    MARIA = "MEDIKIOSK:" + "5e5e" * 9
+    line = pa.remember_cloud_answer(conn, {"ok": True, "qrToken": MARIA, "patient": {"id": "P-00007", "name": "Maria"}})
+    check("online login is saved for offline login (even with no list synced yet)",
+          pa.check_login(conn, MARIA) == {"ok": True, "patient": {"id": "P-00007", "name": "Maria"}}, str(line))
+    check("remembering does not touch the 'last sync' time (the list sync still gets everything)",
+          edge_db.get_meta(conn, edge_db.LAST_PATIENT_SYNC) is None)
+    dump = json.dumps([dict(r) for r in conn.execute("SELECT * FROM patients_cache")])
+    check("remembered: only a hash of the code is stored", ("5e5e" * 9) not in dump.lower())
+    check("a cloud answer without a code changes nothing",
+          "ignored" in pa.remember_cloud_answer(conn, {"ok": True, "patient": {"id": "P-X"}}) and edge_db.patient_count(conn) == 1)
+    check("a cloud answer without a patient id changes nothing",
+          "ignored" in pa.remember_cloud_answer(conn, {"ok": True, "qrToken": ANA}) and edge_db.patient_count(conn) == 1)
+    check("cloud refused a code nobody here has: nothing to do",
+          pa.remember_cloud_answer(conn, {"ok": False, "qrToken": ANA}) is None)
+    pa.remember_cloud_answer(conn, {"ok": False, "qrToken": MARIA})
+    check("cloud refused a saved code (deactivated / new QR): refused offline too",
+          pa.check_login(conn, MARIA) == {"ok": False, "reason": "inactive"})
+    pa.remember_cloud_answer(conn, {"ok": True, "qrToken": MARIA, "patient": {"id": "P-00007", "name": "Maria"}})
+    check("accepted online again (reactivated): works offline again", pa.check_login(conn, MARIA)["ok"])
+    edge_db.apply_patient_sync(conn, [{"id": "P-00007", "first_name": "Maria", "qr_hash": pa.qr_hash(MARIA), "active": False}], [], "T9")
+    check("the regular list sync still has the last word", pa.check_login(conn, MARIA) == {"ok": False, "reason": "inactive"})
+    conn.close()
+
     # ---- 4. the real programs over MQTT ----
     mosq = shutil.which("mosquitto") or next((p for p in [r"C:\Program Files\mosquitto\mosquitto.exe"] if os.path.exists(p)), None)
     if not mosq:
@@ -207,6 +232,16 @@ try:
         CLOUD.down = True; time.sleep(2)
         r = ask("MEDIKIOSK:" + "c0de" * 9)
         check("MQTT login: still works while the cloud is unreachable", r and r["ok"], str(r))
+        LIZA = "MEDIKIOSK:" + "1a2b" * 9
+        cl.publish("medikiosk/K-TEST/auth/remember",
+                   json.dumps({"ok": True, "qrToken": LIZA, "patient": {"id": "P-00042", "name": "Liza"}}), qos=1)
+        time.sleep(1.5)
+        r = ask(LIZA)
+        check("MQTT: a patient the cloud accepted online then logs in offline", r and r["ok"] and r["patient"]["id"] == "P-00042", str(r))
+        cl.publish("medikiosk/K-TEST/auth/remember", json.dumps({"ok": False, "qrToken": LIZA}), qos=1)
+        time.sleep(1.5)
+        r = ask(LIZA)
+        check("MQTT: a code the cloud refused is refused offline too", r and r.get("reason") == "inactive", str(r))
         CLOUD.down = False
         cl.loop_stop(); cl.disconnect()
         for f in logs.values(): f.close()

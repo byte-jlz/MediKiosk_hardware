@@ -17,6 +17,10 @@ Commands (type them in this window):
     offline / online     pretend the internet is down / back (logins keep working from the kiosk's list)
     help, quit
 
+It also answers the kiosk's ONLINE QR login (POST /api/patient/login-qr), like the real backend:
+200 with the patient, or 401 for an unknown / deactivated code. 'offline' stops both answers, so the
+kiosk falls back to its own saved list - that's the offline login test.
+
 It only answers this laptop (127.0.0.1) and only the simulation's key. Nothing is saved: every start
 begins with the same demo patients. The real backend is never contacted.
 
@@ -109,6 +113,36 @@ class Handler(BaseHTTPRequestHandler):
             what = "the whole list" if not since else f"{len(out)} changed, {len(gone)} deleted"
             print(f"\n  [cloud] kiosk {self.headers.get('X-Kiosk-Id')} synced: {what}\n> ", end="", flush=True)
         self.send_json({"server_time": server_time, "patients": out, "deleted": gone})
+
+    def do_POST(self):
+        """The kiosk's online QR login, answered like the real backend (POST /api/patient/login-qr)."""
+        if not online:                          # "no internet": the kiosk must fall back to its own list
+            self.close_connection = True
+            self.connection.close()
+            return
+        if urlparse(self.path).path.rstrip("/") != "/api/patient/login-qr":
+            self.send_response(404); self.end_headers(); return
+        try:
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        except ValueError:
+            body = {}
+        h = qr_hash(str(body.get("qrToken") or ""))
+        with lock:
+            if mongo_db is not None:
+                match = [{"id": p["id"], "first_name": p["first_name"], "active": p["active"]}
+                         for p in mongo_last if p["qr_hash"] == h]
+            else:
+                match = [p for p in patients.values() if qr_hash(p["code"]) == h]
+        p = match[0] if match else None
+        if not p or not p["active"]:
+            print("\n  [cloud] online QR login REFUSED (401)\n> ", end="", flush=True)
+            data = json.dumps({"detail": "This QR code is not valid"}).encode()
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers(); self.wfile.write(data); return
+        print(f"\n  [cloud] online QR login OK: {p['first_name']} ({p['id']})\n> ", end="", flush=True)
+        self.send_json({"token": "sim-token", "patient": {"id": p["id"], "firstName": p["first_name"], "lastName": ""}})
 
     def answer_from_mongo(self):
         """The whole real list every time (READ-ONLY find). MongoDB unreachable = answer like no internet."""
@@ -216,7 +250,7 @@ def main():
                 p = put(p["first_name"], code=secrets.token_hex(18), active=p["active"], pid=p["id"])
                 print(f"  {p['first_name']}: new code {p['code']} (old {old[:6]}... stops working after the next sync)")
         elif cmd == "offline":
-            online = False; print("  cloud OFFLINE - the kiosk can't sync, but logins keep working from its saved list")
+            online = False; print("  cloud OFFLINE - no sync and no online login: the kiosk uses its saved list")
         elif cmd == "online":
             online = True; print("  cloud ONLINE - the kiosk gets every change at its next sync")
         elif cmd:

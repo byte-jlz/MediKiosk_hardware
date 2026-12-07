@@ -31,6 +31,27 @@ def normalize_qr(value):
     return text.lower()
 
 
+def remember_cloud_answer(conn, msg):
+    """The kiosk screen asks the CLOUD first (online login) and tells the edge what it answered:
+        {"ok": true,  "qrToken": ..., "patient": {"id", "name"}}  -> keep that patient for offline login
+        {"ok": false, "qrToken": ...}                              -> the cloud refused the code: turn it off here
+    Returns a short line for the log (never the code itself), or None when nothing changed."""
+    if not isinstance(msg, dict) or not normalize_qr(msg.get("qrToken")):
+        return "ignored a cloud answer without a QR code"
+    h = qr_hash(msg.get("qrToken"))
+    if msg.get("ok") is True:
+        p = msg.get("patient") if isinstance(msg.get("patient"), dict) else {}
+        pid = str(p.get("id") or "").strip()
+        if not pid:
+            return "ignored a cloud answer without a patient id"
+        edge_db.remember_patient(conn, pid, str(p.get("name") or "")[:60], h)
+        return f"online login {pid}: saved on this kiosk for offline login"
+    if msg.get("ok") is False:
+        n = edge_db.forget_qr(conn, h)
+        return f"the cloud refused a code: {n} saved patient(s) with it turned off" if n else None
+    return "ignored a cloud answer without ok true/false"
+
+
 def qr_hash(value):
     """SHA-256 (hex) of the normalized QR code. MUST give the same result as the backend's qr_hash()."""
     return hashlib.sha256(normalize_qr(value).encode("utf-8")).hexdigest()

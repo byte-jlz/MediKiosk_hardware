@@ -24,14 +24,21 @@ kiosk_agent.py --medikiosk/K-01/result--> local Mosquitto --> edge_service.py --
 The urgency tier is stored and sent to the backend only. It is **not** published on the local broker
 the kiosk screen listens to. The screen only gets `medikiosk/K-01/edge/assessment` (saved / redo, no tier).
 
-## Offline QR login (panel item 4)
+## QR login: online first, offline from the kiosk's list (panel item 4)
 
 ```
-cloud backend  --GET /api/kiosk/patients?since=... (every 60 s)-->  sync_worker.py --> SQLite patients_cache
+kiosk screen   --POST /api/patient/login-qr (up to 8 s)-------------->  cloud backend
+               --medikiosk/K-01/auth/remember {ok, qrToken, patient?}->  edge_service.py (saves / turns off in patients_cache)
+   (only when the cloud can't answer:)
 kiosk screen   --medikiosk/K-01/auth/req {reqId, qrToken, ts}---->  edge_service.py (reads patients_cache)
                <--medikiosk/K-01/auth/res {reqId, ok, patient{id,name} | reason}--
+cloud backend  --GET /api/kiosk/patients?since=... (every 60 s)-->  sync_worker.py --> SQLite patients_cache
 ```
-- The Pi decides every login itself, with or without internet. Each attempt is written to `auth_log`.
+- The kiosk screen asks the CLOUD first. A cloud "no" (401/403) is final: the kiosk list is not asked.
+- Only when the cloud can't answer (no internet, 5xx, 404, no answer in 8 s) does the Pi decide from its own list.
+- Every online answer is passed to the Pi (`auth/remember`): a patient who logged in online once also works
+  offline, and a code the cloud refused stops working offline too - even before the list sync endpoint exists.
+- Offline attempts are written to `auth_log`.
 - Only the SHA-256 of each QR code is stored (`patient_auth.qr_hash`), which must match the backend's `qr_hash()`.
 - `reason` is `unknown_code`, `inactive` (deactivated/deleted in the cloud), `not_ready` (no sync yet) or `bad_request`.
 - The list is never emptied: no internet or an empty reply leaves it as it is.

@@ -154,7 +154,14 @@ if ($startSender) {
     Say "3 Sender NOT started (no EMQX address) - visits stay in $SimDir"
 }
 Open-Window "4 Backup ($Kiosk)" $HW "& '$Py' agent\save_readings.py"
-Open-Window "5 Website" $FE "npm run dev"
+if ($FakeCloud) {
+    # the website's ONLINE QR login goes to the fake cloud too (not the real backend in .env)
+    $env:VITE_API_BASE_URL = "http://127.0.0.1:8799"
+    Open-Window "5 Website (online login -> fake cloud)" $FE "npm run dev"
+    Remove-Item Env:VITE_API_BASE_URL -ErrorAction SilentlyContinue
+} else {
+    Open-Window "5 Website" $FE "npm run dev"
+}
 
 # the password is only needed by the Sender window, which already has it
 Remove-Item Env:MEDIKIOSK_BROKER_PASSWORD -ErrorAction SilentlyContinue
