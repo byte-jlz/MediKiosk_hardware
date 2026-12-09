@@ -27,6 +27,8 @@
   },
   "broker_note": "'broker' = the UPLINK to the backend (cloud later, TLS). 'local_broker' = the Mosquitto on this Pi that the agent and the kiosk screen use.",
   "ack_timeout_s": 10,
+  "patient_sync_interval_s": 60,
+  "api_timeout_s": 30,
   "retention_days": 7,
   "qr_public_key_path": "qr_public.pem",
   "qr_audience": "medikiosk",

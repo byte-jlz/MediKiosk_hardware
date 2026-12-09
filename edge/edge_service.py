@@ -13,6 +13,15 @@ edge_service.py - the ML + SQLite part of the kiosk. Runs next to kiosk_agent.py
 It never touches the sensors, and the agent needs no changes. The tier is staff-only, so it is stored
 and sent to the backend, but it is NOT published on the local broker the kiosk screen listens to.
 
+It also answers QR logins from the kiosk's own patient list (works without internet):
+    kiosk screen --medikiosk/K-01/auth/req {reqId, qrToken}--> edge_service.py --> patients_cache
+                 <--medikiosk/K-01/auth/res {reqId, ok, patient | reason}--
+(sync_worker.py erases saved codes that stopped working; see patient_auth.py)
+The kiosk screen asks the PI first. The cloud is asked in the background (or right away for a code the
+Pi doesn't know), and the screen passes its answer on, so a first online login is saved and a code the
+cloud refuses stops working here:
+    kiosk screen --medikiosk/K-01/auth/remember {ok, qrToken, patient?}--> edge_service.py --> patients_cache
+
 Run:  python3 edge_service.py [edge_config.json]
 """
 import json, os, queue, signal, sys, threading, time, traceback
@@ -23,10 +32,12 @@ import paho.mqtt.client as mqtt
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import edge_db
+import patient_auth
 from visit_recorder import VisitRecorder
 
 REAL_KIOSKS = ("K-01",)   # the real kiosk(s): simulated results are never accepted for these
 NEEDED = ("bmi", "respirationSpo2Hr", "bloodPressure", "temperature")     # the four kiosk steps
+AUTH_MAX_AGE_S = 15       # a login request older than this is dropped: the kiosk screen has given up on it
 
 
 def log(msg):
@@ -49,6 +60,9 @@ class EdgeService:
         self.t_result = f"medikiosk/{self.kiosk}/result"
         self.t_out = f"medikiosk/{self.kiosk}/edge/assessment"
         self.t_status = f"medikiosk/{self.kiosk}/edge/status"
+        self.t_auth_req = f"medikiosk/{self.kiosk}/auth/req"
+        self.t_auth_res = f"medikiosk/{self.kiosk}/auth/res"
+        self.t_auth_remember = f"medikiosk/{self.kiosk}/auth/remember"
         self.recorder = VisitRecorder(cfg)                    # loads the ML model once
         self.conn = edge_db.connect(cfg["db_path"])           # used by the worker thread only
         self.inbox = queue.Queue()
@@ -62,17 +76,46 @@ class EdgeService:
         self.client.will_set(self.t_status, json.dumps({"online": False}), qos=1, retain=True)
         self.client.reconnect_delay_set(min_delay=1, max_delay=10)
         self.client.on_connect = self._on_connect
-        self.client.on_message = lambda c, u, msg: self.inbox.put(msg.payload)
+        self.client.on_message = lambda c, u, msg: self.inbox.put((msg.topic, msg.payload))
 
     def _on_connect(self, client, _u, _f, rc, _p):
         if rc.is_failure:
             log(f"MQTT connect failed: {rc}"); return
         client.subscribe(self.t_result, qos=1)
+        # QoS 0: a login request is never kept for later - if we were down, the kiosk screen already gave up
+        client.subscribe(self.t_auth_req, qos=0)
+        client.subscribe(self.t_auth_remember, qos=1)          # the cloud's answer to an online login
         client.publish(self.t_status, json.dumps({"online": True, "model": self.cfg["model_version"]}), qos=1, retain=True)
-        log(f"connected to {self.b['host']}:{self.b['port']} - listening on {self.t_result}")
+        log(f"connected to {self.b['host']}:{self.b['port']} - listening on {self.t_result} and {self.t_auth_req}")
 
     def say(self, payload):
         self.client.publish(self.t_out, json.dumps(payload), qos=1)
+
+    # ---- one QR login request from the kiosk screen ----
+    def handle_auth(self, raw):
+        try:
+            r = json.loads(raw)
+            req_id = r.get("reqId")
+        except (ValueError, AttributeError):
+            log("ignored a login request that is not JSON"); return
+        if not req_id:
+            log("ignored a login request without reqId"); return
+        ts = r.get("ts")
+        if isinstance(ts, (int, float)) and time.time() - ts / (1000 if ts > 1e11 else 1) > AUTH_MAX_AGE_S:
+            log("ignored an old login request (the kiosk screen already gave up on it)"); return
+        out = patient_auth.check_login(self.conn, r.get("qrToken"))
+        log(f"QR login: {'OK ' + out['patient']['id'] if out['ok'] else 'refused (' + out['reason'] + ')'}")
+        self.client.publish(self.t_auth_res, json.dumps({"reqId": req_id, **out, "ts": round(time.time(), 3)}), qos=0)
+
+    # ---- the cloud's answer to an online login (sent by the kiosk screen) ----
+    def handle_remember(self, raw):
+        try:
+            msg = json.loads(raw)
+        except ValueError:
+            log("ignored a cloud login answer that is not JSON"); return
+        line = patient_auth.remember_cloud_answer(self.conn, msg)
+        if line:
+            log(line)
 
     # ---- one agent result message ----
     def handle(self, raw):
@@ -116,15 +159,22 @@ class EdgeService:
             self.say({"session": session, "status": out["status"], "redo_vitals": out["redo_vitals"], "ts": round(time.time(), 3)})
 
     def run(self):
+        n = edge_db.patient_count(self.conn)
+        log(f"{n} patients saved on this kiosk for offline QR login")
         self.client.connect_async(self.b["host"], self.b["port"], keepalive=30)
         self.client.loop_start()
         while not self.stopping.is_set():
             try:
-                raw = self.inbox.get(timeout=0.5)
+                topic, raw = self.inbox.get(timeout=0.5)
             except queue.Empty:
                 continue
             try:
-                self.handle(raw)
+                if topic == self.t_auth_req:
+                    self.handle_auth(raw)
+                elif topic == self.t_auth_remember:
+                    self.handle_remember(raw)
+                else:
+                    self.handle(raw)
             except Exception:
                 traceback.print_exc()                         # a bug must not stop the service
         self.client.publish(self.t_status, json.dumps({"online": False}), qos=1, retain=True).wait_for_publish(timeout=2)

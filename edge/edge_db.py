@@ -28,6 +28,13 @@ def connect(path):
     if "external_id" not in cols:
         conn.execute("ALTER TABLE sessions ADD COLUMN external_id TEXT")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_ext ON sessions(external_id, started_at)")
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(auth_log)")}
+    for col in ("event_id", "sent_at"):
+        if col not in cols:
+            try:
+                conn.execute(f"ALTER TABLE auth_log ADD COLUMN {col} TEXT")
+            except sqlite3.OperationalError:     # the other program added it at the same moment
+                pass
     return conn
 
 
@@ -182,6 +189,88 @@ def queue_depth(conn):
     return {r["status"]: r["n"] for r in conn.execute("SELECT status, COUNT(*) n FROM outbox GROUP BY status")}
 
 
+# ---------- the patients saved on this kiosk (offline QR login) ----------
+LAST_PATIENT_SYNC = "patients_last_sync"      # kiosk_meta key: the cloud's server_time of the last successful check
+
+
+def get_meta(conn, key, default=None):
+    row = conn.execute("SELECT value FROM kiosk_meta WHERE key=?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def saved_hashes(conn):
+    return [r["qr_hash"] for r in conn.execute("SELECT qr_hash FROM patients_cache ORDER BY patient_id")]
+
+
+def apply_patient_check(conn, asked, valid, server_time):
+    """Save the cloud's answer about the codes in `asked`, all in ONE transaction (power cut).
+    A code listed in `valid` is confirmed (and the first name refreshed); every other ASKED code is erased.
+    Codes that were not asked about (saved while the request was on its way) are left alone.
+    Returns the number erased."""
+    good = {str(v.get("qr_hash") or "").lower(): v for v in valid if isinstance(v, dict)}
+    now, removed = utc_now(), 0
+    with _Tx(conn):
+        for h in asked:
+            if h in good:
+                conn.execute("UPDATE patients_cache SET display_name=?, synced_at=? WHERE qr_hash=?",
+                             (str(good[h].get("first_name") or "")[:60], now, h))
+            else:
+                removed += conn.execute("DELETE FROM patients_cache WHERE qr_hash=?", (h,)).rowcount
+        if server_time:
+            conn.execute("INSERT INTO kiosk_meta(key, value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                         (LAST_PATIENT_SYNC, str(server_time)))
+    return removed
+
+
+def remember_patient(conn, patient_id, display_name, qr_hash):
+    """The CLOUD just accepted this patient's QR at this kiosk: keep them, so the same code also works here
+    without internet. A newer code for the same patient replaces the old one."""
+    with _Tx(conn):
+        conn.execute("""INSERT INTO patients_cache(patient_id, display_name, qr_hash, synced_at) VALUES(?,?,?,?)
+                        ON CONFLICT(patient_id) DO UPDATE SET display_name=excluded.display_name,
+                          qr_hash=excluded.qr_hash, synced_at=excluded.synced_at""",
+                     (patient_id, display_name, qr_hash, utc_now()))
+
+
+def forget_qr(conn, qr_hash):
+    """The CLOUD refused this QR (unknown, replaced or deactivated): erase it. Returns how many had it."""
+    with _Tx(conn):
+        return conn.execute("DELETE FROM patients_cache WHERE qr_hash=?", (qr_hash,)).rowcount
+
+
+def find_patient_by_hash(conn, qr_hash):
+    """The saved patient with this QR hash, or None."""
+    return conn.execute("SELECT * FROM patients_cache WHERE qr_hash=?", (qr_hash,)).fetchone()
+
+
+def patient_count(conn):
+    return conn.execute("SELECT COUNT(*) FROM patients_cache").fetchone()[0]
+
+
+def log_auth(conn, result, patient_id=None):
+    with _Tx(conn):
+        conn.execute("INSERT INTO auth_log(at, result, patient_id, event_id) VALUES(?,?,?,?)",
+                     (utc_now(), result, patient_id, uuid.uuid4().hex if result == "ok" else None))
+
+
+def unsent_sign_ins(conn, limit=200):
+    """The outbox of successful sign-ins the cloud has not confirmed yet, oldest first."""
+    return [{"id": r["event_id"], "at": r["at"], "patient_id": r["patient_id"]} for r in conn.execute(
+        "SELECT event_id, at, patient_id FROM auth_log WHERE event_id IS NOT NULL AND sent_at IS NULL ORDER BY log_id LIMIT ?",
+        (limit,))]
+
+
+def mark_sign_ins_sent(conn, event_ids):
+    now, n = utc_now(), 0
+    with _Tx(conn):
+        for e in event_ids:
+            n += conn.execute("UPDATE auth_log SET sent_at=? WHERE event_id=? AND sent_at IS NULL", (now, e)).rowcount
+    return n
+
+
+AUTH_LOG_DAYS = 30      # how long the record of QR sign-in attempts is kept
+
+
 def purge(conn, retention_days=7):
     """Delete data older than the retention window, but only once it has been synced."""
     cutoff = utc_now(-retention_days * 86400)
@@ -197,3 +286,5 @@ def purge(conn, retention_days=7):
                         AND session_id NOT IN (SELECT session_id FROM readings)""", (cutoff,))
         conn.execute("DELETE FROM scans WHERE received_at < ?", (cutoff,))
         conn.execute("DELETE FROM qr_seen WHERE seen_at < ?", (cutoff,))
+        conn.execute("DELETE FROM auth_log WHERE at < ? AND (event_id IS NULL OR sent_at IS NOT NULL)",   # never an unsent one
+                     (utc_now(-AUTH_LOG_DAYS * 86400),))

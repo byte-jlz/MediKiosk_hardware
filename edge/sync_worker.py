@@ -13,10 +13,19 @@ variables, so the real password never has to be committed to git:
     MEDIKIOSK_BROKER_CA_FILE   only for a self-signed broker; EMQX Cloud needs none
 
 On the Pi the service reads them from /etc/medikiosk/sync.env (see sync.env.example).
+
+It also keeps the patients saved on this kiosk (for offline QR login) correct, in a separate thread,
+with the cloud backend's POST /api/kiosk/patients/check (see patient_auth.py). That needs two more settings:
+
+    MEDIKIOSK_API_URL          the backend, e.g. https://medikiosk-backend-h410.onrender.com
+    MEDIKIOSK_KIOSK_KEY        this kiosk's secret key (staff console -> Kiosks -> Create sync key)
+
+Without them the patient sync is off and everything else works as before.
 """
 import json, os, queue, random, signal, ssl, sys, threading, time
 import paho.mqtt.client as mqtt
 import edge_db
+import patient_auth
 
 
 def log(msg):
@@ -109,6 +118,12 @@ class SyncWorker:
         log(f"connecting to {b['host']}:{b['port']}{' (TLS)' if b['tls'] else ''} as {b.get('username') or 'anonymous'}...")
         self.client.connect_async(b["host"], b["port"], keepalive=30)
         self.client.loop_start()
+        patients = patient_auth.PatientSync(self.cfg)
+        if patients.enabled():
+            patients.start()
+        else:
+            log("patient check is OFF (MEDIKIOSK_API_URL / MEDIKIOSK_KIOSK_KEY not set) - "
+                "saved patients stay as they are")
         last_purge = 0
         while not self.stop:
             if time.monotonic() - last_purge > 3600:
@@ -123,6 +138,7 @@ class SyncWorker:
             if not ok:
                 delay = min(2 ** row["attempts"], 60) + random.uniform(0, 1)   # exponential backoff + jitter
                 edge_db.mark_retry(self.conn, row["message_id"], delay)
+        patients.stop_event.set()
         # A clean disconnect makes the broker DISCARD the last-will, so say "offline" ourselves before leaving.
         # (A crash or power cut is covered by the last-will set in __init__.)
         try:

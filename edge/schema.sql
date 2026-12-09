@@ -149,3 +149,25 @@ CREATE TABLE IF NOT EXISTS queue_snapshots (
     order_critical_first TEXT,                 -- order under the active tie-break with critical_first forced on
     differs_critical  INTEGER                  -- 1 if that order differs from the same rule with critical_first off
 );
+
+-- The patients who have signed in ON THIS KIOSK, so they can sign in again with their QR code even
+-- without internet. A row is added after their first online login. sync_worker.py regularly asks the
+-- cloud whether each saved code still works and ERASES the ones that don't (replaced, deactivated, deleted).
+-- qr_hash is the SHA-256 of the QR code (same as the backend's qr_hash()), never the code itself.
+CREATE TABLE IF NOT EXISTS patients_cache (
+    patient_id   TEXT PRIMARY KEY,              -- the cloud's patient id (sent with every visit)
+    display_name TEXT NOT NULL DEFAULT '',      -- first name only, for "Hi, Juan!"
+    qr_hash      TEXT NOT NULL,
+    synced_at    TEXT NOT NULL                  -- when the cloud last confirmed this code
+);
+CREATE INDEX IF NOT EXISTS idx_patients_qr ON patients_cache(qr_hash);
+
+-- Every QR login attempt at this kiosk (the QR code itself is never stored).
+CREATE TABLE IF NOT EXISTS auth_log (
+    log_id     INTEGER PRIMARY KEY AUTOINCREMENT,
+    at         TEXT NOT NULL,
+    result     TEXT NOT NULL CHECK (result IN ('ok','unknown_code','inactive','not_ready','bad_request')),
+    patient_id TEXT,                            -- NULL when no patient matched
+    event_id   TEXT,                            -- successful sign-ins only: unique ID for the cloud's audit log
+    sent_at    TEXT                             -- NULL = still waiting in this outbox
+);
