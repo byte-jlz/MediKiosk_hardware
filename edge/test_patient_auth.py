@@ -4,12 +4,12 @@
 
 Parts 1-3 need nothing else. Part 4 (the real edge_service.py and sync_worker.py over MQTT) needs
 mosquitto installed; it is skipped with a note if it isn't. A stand-in for the cloud's
-GET /api/kiosk/patients runs inside this script, so no internet or real backend is needed.
+POST /api/kiosk/patients/check runs inside this script, so no internet or real backend is needed.
 """
 import json, os, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.error, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urlparse
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -39,24 +39,17 @@ def wait_for(fn, timeout=20):
 
 # ---------------------------------------------------------------- stand-in cloud backend
 class Cloud:
-    """GET /api/kiosk/patients?since=... with X-Kiosk-Id / X-Kiosk-Key, like the real one will be."""
+    """POST /api/kiosk/patients/check with X-Kiosk-Id / X-Kiosk-Key, like the real one."""
     def __init__(self):
-        self.patients, self.deleted, self.requests = {}, {}, []
-        self.clock = 1000            # fake server time, goes up by 1 per change
-        self.down = False
-
-    def tick(self):
-        self.clock += 1; return f"T{self.clock:06d}"
+        self.patients, self.requests = {}, []
+        self.sign_ins = {}
+        self.down, self.garbled = False, False
 
     def put(self, pid, name, code, active=True):
-        self.patients[pid] = {"id": pid, "first_name": name, "qr_hash": pa.qr_hash(code), "active": active,
-                              "updated_at": self.tick()}
+        self.patients[pid] = {"id": pid, "first_name": name, "qr_hash": pa.qr_hash(code), "active": active}
 
     def delete(self, pid):
-        self.patients.pop(pid, None); self.deleted[pid] = self.tick()
-
-    def wipe(self):                  # the cloud came back empty (e.g. restarted without its data)
-        self.patients, self.deleted = {}, {}
+        self.patients.pop(pid, None)
 
 
 CLOUD = Cloud()
@@ -65,18 +58,24 @@ CLOUD = Cloud()
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
 
-    def do_GET(self):
-        u = urlparse(self.path)
-        if CLOUD.down or u.path != "/api/kiosk/patients":
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        path = urlparse(self.path).path
+        if CLOUD.down or path not in ("/api/kiosk/patients/check", "/api/kiosk/sign-ins"):
             self.send_response(503 if CLOUD.down else 404); self.end_headers(); return
-        since = parse_qs(u.query).get("since", [None])[0]
-        CLOUD.requests.append({"since": since, "kiosk": self.headers.get("X-Kiosk-Id")})
+        if path == "/api/kiosk/sign-ins":
+            if self.headers.get("X-Kiosk-Key") != KEY:
+                self.send_response(401); self.end_headers(); return
+            CLOUD.sign_ins.update({e["id"]: e for e in body["events"]})
+            data = json.dumps({"detail": "?"} if CLOUD.garbled else {"received": [e["id"] for e in body["events"]]}).encode()
+            self.send_response(200); self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data); return
+        CLOUD.requests.append({"hashes": body.get("hashes"), "kiosk": self.headers.get("X-Kiosk-Id")})
         if self.headers.get("X-Kiosk-Key") != KEY:
             self.send_response(401); self.end_headers(); return
-        body = {"server_time": CLOUD.tick(),          # "now" on the server, later than every change so far
-                "patients": [p for p in CLOUD.patients.values() if not since or p["updated_at"] >= since],
-                "deleted": [{"id": i, "deleted_at": t} for i, t in CLOUD.deleted.items() if not since or t >= since]}
-        data = json.dumps(body).encode()
+        valid = [{"qr_hash": p["qr_hash"], "id": p["id"], "first_name": p["first_name"]}
+                 for p in CLOUD.patients.values() if p["active"] and p["qr_hash"] in body["hashes"]]
+        data = json.dumps({"detail": "?"} if CLOUD.garbled else {"server_time": "T1", "valid": valid}).encode()
         self.send_response(200); self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
 
@@ -99,85 +98,110 @@ try:
     check("hash is plain SHA-256 of the lower-case code (must match the backend's qr_hash())",
           pa.qr_hash(JUAN) == hashlib.sha256(raw.encode()).hexdigest())
 
-    # ---- 2. login from the local list ----
+    # ---- 2. login from the patients saved on this kiosk ----
     conn = edge_db.connect(str(TMP / "unit.db"))
-    check("before any sync: 'not_ready'", pa.check_login(conn, JUAN) == {"ok": False, "reason": "not_ready"})
-    edge_db.apply_patient_sync(conn, [{"id": "PAT-1", "first_name": "Juan", "qr_hash": pa.qr_hash(JUAN), "active": True}],
-                               [], "T1")
+    check("nothing saved yet: unknown code", pa.check_login(conn, JUAN) == {"ok": False, "reason": "unknown_code"})
+    line = pa.remember_cloud_answer(conn, {"ok": True, "qrToken": JUAN, "patient": {"id": "PAT-1", "name": "Juan"}})
     out = pa.check_login(conn, JUAN)
-    check("valid QR code logs in with the right patient", out == {"ok": True, "patient": {"id": "PAT-1", "name": "Juan"}}, str(out))
-    check("unknown QR code is refused", pa.check_login(conn, ANA) == {"ok": False, "reason": "unknown_code"})
+    check("after one online login the code works from the Pi", out == {"ok": True, "patient": {"id": "PAT-1", "name": "Juan"}}, str(line))
+    check("someone who never signed in here is not on this kiosk", pa.check_login(conn, ANA) == {"ok": False, "reason": "unknown_code"})
     check("empty QR code is refused", pa.check_login(conn, "  ") == {"ok": False, "reason": "bad_request"})
-    edge_db.apply_patient_sync(conn, [{"id": "PAT-1", "first_name": "Juan", "qr_hash": pa.qr_hash(JUAN), "active": False}],
-                               [], "T2")
-    check("deactivated patient is refused", pa.check_login(conn, JUAN) == {"ok": False, "reason": "inactive"})
-    log_rows = [dict(r) for r in conn.execute("SELECT result, patient_id FROM auth_log ORDER BY log_id")]
-    check("every attempt is in auth_log", [r["result"] for r in log_rows] ==
-          ["not_ready", "ok", "unknown_code", "bad_request", "inactive"], str([r["result"] for r in log_rows]))
+    log_rows = [r["result"] for r in conn.execute("SELECT result FROM auth_log ORDER BY log_id")]
+    check("every attempt is in auth_log", log_rows == ["unknown_code", "ok", "unknown_code", "bad_request"], str(log_rows))
     dump = "\n".join(" ".join(map(str, r)) for t in ("auth_log", "patients_cache") for r in conn.execute(f"SELECT * FROM {t}"))
     check("the QR code itself is never stored on the Pi", raw not in dump.lower())
-    conn.close()
-
-    # ---- 3. cloud -> Pi sync ----
-    conn = edge_db.connect(str(TMP / "sync.db"))
-    CLOUD.put("PAT-1", "Juan", JUAN); CLOUD.put("PAT-2", "Ana", ANA)
-    up, gone = pa.sync_once(conn, API)
-    check("first sync downloads the whole list", (up, gone) == (2, 0) and CLOUD.requests[-1]["since"] is None,
-          f"updated {up}, since={CLOUD.requests[-1]['since']}")
-    check("the kiosk id is sent with the request", CLOUD.requests[-1]["kiosk"] == "K-TEST")
-    check("synced patient can log in", pa.check_login(conn, ANA)["ok"])
-    saved = edge_db.get_meta(conn, edge_db.LAST_PATIENT_SYNC)
-    up, gone = pa.sync_once(conn, API)
-    check("next sync asks only for changes since the last one", saved and CLOUD.requests[-1]["since"] == saved and up == 0,
-          f"since={CLOUD.requests[-1]['since']}, updated {up}")
-    NEW = "MEDIKIOSK:" + "9e0d" * 9
-    CLOUD.put("PAT-1", "Juan", NEW)               # the admin gave Juan a new QR code
-    up, _ = pa.sync_once(conn, API)
-    check("new QR code: only that patient is downloaded", up == 1)
-    check("new QR code: old code refused, new code works",
-          pa.check_login(conn, JUAN)["reason"] == "unknown_code" and pa.check_login(conn, NEW)["ok"])
-    CLOUD.delete("PAT-2"); pa.sync_once(conn, API)
-    check("patient deleted in the cloud is refused after a sync", pa.check_login(conn, ANA) == {"ok": False, "reason": "inactive"})
-    CLOUD.put("PAT-3", "Maria", "MEDIKIOSK:" + "11aa" * 9); pa.sync_once(conn, API)
-    check("patient registered in the cloud can log in after a sync", pa.check_login(conn, "MEDIKIOSK:" + "11aa" * 9)["ok"])
-    before = edge_db.patient_count(conn)
-    CLOUD.wipe(); pa.sync_once(conn, API)
-    check("an empty reply from the cloud does not wipe the list", edge_db.patient_count(conn) == before and pa.check_login(conn, NEW)["ok"])
-    CLOUD.down = True
-    try: pa.sync_once(conn, API); check("cloud down (HTTP 503): reported as temporary", False)
-    except pa.CloudUnavailable: check("cloud down (HTTP 503): reported as temporary", True)
-    check("cloud down: logins still work from the saved list", pa.check_login(conn, NEW)["ok"])
-    CLOUD.down = False
-    try: pa.sync_once(conn, dict(API, key="wrong")); check("wrong kiosk key is reported clearly", False)
-    except pa.SyncRefused as e: check("wrong kiosk key is reported clearly", "key" in str(e), str(e))
-    dead = dict(API, url=f"http://127.0.0.1:{free_port()}")
-    try: pa.sync_once(conn, dead); check("no internet: sync fails without changing anything", False)
-    except (urllib.error.URLError, OSError): check("no internet: sync fails without changing anything", edge_db.patient_count(conn) == before)
-    conn.close()
-
-    # ---- 3b. online login remembered for offline login (auth/remember) ----
-    conn = edge_db.connect(str(TMP / "remember.db"))
-    MARIA = "MEDIKIOSK:" + "5e5e" * 9
-    line = pa.remember_cloud_answer(conn, {"ok": True, "qrToken": MARIA, "patient": {"id": "P-00007", "name": "Maria"}})
-    check("online login is saved for offline login (even with no list synced yet)",
-          pa.check_login(conn, MARIA) == {"ok": True, "patient": {"id": "P-00007", "name": "Maria"}}, str(line))
-    check("remembering does not touch the 'last sync' time (the list sync still gets everything)",
-          edge_db.get_meta(conn, edge_db.LAST_PATIENT_SYNC) is None)
-    dump = json.dumps([dict(r) for r in conn.execute("SELECT * FROM patients_cache")])
-    check("remembered: only a hash of the code is stored", ("5e5e" * 9) not in dump.lower())
+    conn.execute("INSERT INTO auth_log(at, result) VALUES(?, 'ok')", (edge_db.utc_now(-31 * 86400),))
+    before = conn.execute("SELECT COUNT(*) FROM auth_log").fetchone()[0]
+    edge_db.purge(conn)
+    check("sign-in records older than 30 days are cleaned up, newer ones stay",
+          conn.execute("SELECT COUNT(*) FROM auth_log").fetchone()[0] == before - 1)
     check("a cloud answer without a code changes nothing",
           "ignored" in pa.remember_cloud_answer(conn, {"ok": True, "patient": {"id": "P-X"}}) and edge_db.patient_count(conn) == 1)
     check("a cloud answer without a patient id changes nothing",
           "ignored" in pa.remember_cloud_answer(conn, {"ok": True, "qrToken": ANA}) and edge_db.patient_count(conn) == 1)
-    check("cloud refused a code nobody here has: nothing to do",
-          pa.remember_cloud_answer(conn, {"ok": False, "qrToken": ANA}) is None)
-    pa.remember_cloud_answer(conn, {"ok": False, "qrToken": MARIA})
-    check("cloud refused a saved code (deactivated / new QR): refused offline too",
-          pa.check_login(conn, MARIA) == {"ok": False, "reason": "inactive"})
-    pa.remember_cloud_answer(conn, {"ok": True, "qrToken": MARIA, "patient": {"id": "P-00007", "name": "Maria"}})
-    check("accepted online again (reactivated): works offline again", pa.check_login(conn, MARIA)["ok"])
-    edge_db.apply_patient_sync(conn, [{"id": "P-00007", "first_name": "Maria", "qr_hash": pa.qr_hash(MARIA), "active": False}], [], "T9")
-    check("the regular list sync still has the last word", pa.check_login(conn, MARIA) == {"ok": False, "reason": "inactive"})
+    check("cloud refused a code nobody here has: nothing to do", pa.remember_cloud_answer(conn, {"ok": False, "qrToken": ANA}) is None)
+    NEWER = "MEDIKIOSK:" + "77ff" * 9
+    pa.remember_cloud_answer(conn, {"ok": True, "qrToken": NEWER, "patient": {"id": "PAT-1", "name": "Juan"}})
+    check("signing in with a new code replaces the old one",
+          pa.check_login(conn, NEWER)["ok"] and not pa.check_login(conn, JUAN)["ok"] and edge_db.patient_count(conn) == 1)
+    pa.remember_cloud_answer(conn, {"ok": False, "qrToken": NEWER})
+    check("a code the cloud refused is erased from the Pi", edge_db.patient_count(conn) == 0 and not pa.check_login(conn, NEWER)["ok"])
+    conn.close()
+
+    # ---- 3. the Pi checks its saved codes with the cloud ----
+    conn = edge_db.connect(str(TMP / "sync.db"))
+    CLOUD.put("PAT-1", "Juan", JUAN); CLOUD.put("PAT-2", "Ana", ANA); CLOUD.put("PAT-3", "Maria", "MEDIKIOSK:" + "11aa" * 9)
+    check("nothing saved: the check still runs and downloads nobody",
+          pa.sync_once(conn, API) == (0, 0) and CLOUD.requests[-1]["hashes"] == [] and edge_db.patient_count(conn) == 0)
+    for pid, name, code in (("PAT-1", "Juan", JUAN), ("PAT-2", "Ana", ANA)):
+        pa.remember_cloud_answer(conn, {"ok": True, "qrToken": code, "patient": {"id": pid, "name": name}})
+    check("valid codes are kept", pa.sync_once(conn, API) == (2, 0) and pa.check_login(conn, ANA)["ok"])
+    check("only this kiosk's own codes are sent", sorted(CLOUD.requests[-1]["hashes"]) == sorted([pa.qr_hash(JUAN), pa.qr_hash(ANA)]))
+    check("the kiosk id is sent with the request", CLOUD.requests[-1]["kiosk"] == "K-TEST")
+    CLOUD.put("PAT-1", "Juanito", JUAN); pa.sync_once(conn, API)
+    check("a changed first name is refreshed", pa.check_login(conn, JUAN)["patient"]["name"] == "Juanito")
+    CLOUD.put("PAT-1", "Juan", "MEDIKIOSK:" + "9e0d" * 9)          # the staff gave Juan a new QR code
+    check("a replaced code is erased", pa.sync_once(conn, API) == (2, 1) and not pa.check_login(conn, JUAN)["ok"])
+    CLOUD.delete("PAT-2"); pa.sync_once(conn, API)
+    check("a deleted patient is erased, name and all", edge_db.patient_count(conn) == 0)
+    pa.remember_cloud_answer(conn, {"ok": True, "qrToken": ANA, "patient": {"id": "PAT-2", "name": "Ana"}})
+    CLOUD.put("PAT-2", "Ana", ANA, active=False); pa.sync_once(conn, API)
+    check("a deactivated patient is erased", edge_db.patient_count(conn) == 0)
+    pa.remember_cloud_answer(conn, {"ok": True, "qrToken": ANA, "patient": {"id": "PAT-2", "name": "Ana"}})
+
+    def fails(name, api, kinds, text=""):
+        try:
+            pa.sync_once(conn, api); check(name, False)
+        except kinds as e:
+            check(name, text in str(e) and pa.check_login(conn, ANA)["ok"], str(e))     # and nothing was erased
+
+    CLOUD.down = True
+    fails("cloud down (HTTP 503): nothing is erased", API, pa.CloudUnavailable)
+    CLOUD.down = False
+    CLOUD.garbled = True
+    fails("a strange reply erases nothing", API, pa.SyncRefused, "valid")
+    CLOUD.garbled = False
+    fails("wrong kiosk key is reported clearly", dict(API, key="wrong"), pa.SyncRefused, "key")
+    fails("no internet: nothing is erased", dict(API, url=f"http://127.0.0.1:{free_port()}"), (urllib.error.URLError, OSError))
+    sent = len(CLOUD.requests)
+    fails("plain http to another machine is refused before anything is sent",
+          dict(API, url="http://192.168.1.50:8000"), pa.SyncRefused, "https")
+    check("https is accepted, http only for this machine",
+          pa.safe_url("https://x.onrender.com") and pa.safe_url("http://localhost:8000") and not pa.safe_url("http://x.onrender.com")
+          and not pa.safe_url("") and len(CLOUD.requests) == sent)
+    conn.close()
+
+    # ---- 3c. the sign-in outbox ----
+    conn = edge_db.connect(str(TMP / "outbox.db"))
+    CLOUD.sign_ins.clear()
+    pa.remember_cloud_answer(conn, {"ok": True, "qrToken": JUAN, "patient": {"id": "PAT-1", "name": "Juan"}})
+    pa.check_login(conn, JUAN); pa.check_login(conn, ANA); pa.check_login(conn, JUAN)
+    waiting = edge_db.unsent_sign_ins(conn)
+    check("only successful sign-ins wait in the outbox, each with its own ID",
+          [w["patient_id"] for w in waiting] == ["PAT-1", "PAT-1"] and waiting[0]["id"] != waiting[1]["id"], str(waiting))
+    for label, setup, kind in (("no internet", "down", pa.CloudUnavailable), ("a strange reply", "garbled", pa.SyncRefused)):
+        setattr(CLOUD, setup, True)
+        try: pa.send_sign_ins(conn, API); check(f"{label}: records stay in the outbox", False)
+        except kind: check(f"{label}: records stay in the outbox", len(edge_db.unsent_sign_ins(conn)) == 2)
+        setattr(CLOUD, setup, False)
+    conn.execute("UPDATE auth_log SET at=? WHERE event_id=?", (edge_db.utc_now(-40 * 86400), waiting[0]["id"]))
+    edge_db.purge(conn)
+    check("an old record that was never sent is not deleted", len(edge_db.unsent_sign_ins(conn)) == 2)
+    check("back online: everything is sent, with the original times",
+          pa.send_sign_ins(conn, API) == 2 and CLOUD.sign_ins[waiting[0]["id"]]["at"] < waiting[0]["at"] and not edge_db.unsent_sign_ins(conn))
+    check("nothing is sent twice", pa.send_sign_ins(conn, API) == 0 and len(CLOUD.sign_ins) == 2)
+    edge_db.purge(conn)
+    check("once sent, old records are cleaned up", conn.execute("SELECT COUNT(*) FROM auth_log WHERE event_id IS NOT NULL").fetchone()[0] == 1)
+    conn.close()
+
+    old_db = str(TMP / "old.db")                      # a database made before the outbox columns existed
+    import sqlite3
+    raw_conn = sqlite3.connect(old_db)
+    raw_conn.execute("CREATE TABLE auth_log (log_id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, result TEXT NOT NULL, patient_id TEXT)")
+    raw_conn.execute("INSERT INTO auth_log(at, result, patient_id) VALUES('2026-01-01T00:00:00Z','ok','PAT-1')"); raw_conn.commit(); raw_conn.close()
+    conn = edge_db.connect(old_db)
+    edge_db.log_auth(conn, "ok", "PAT-2")
+    check("an older database is upgraded and keeps working", [w["patient_id"] for w in edge_db.unsent_sign_ins(conn)] == ["PAT-2"])
     conn.close()
 
     # ---- 4. the real programs over MQTT ----
@@ -195,7 +219,11 @@ try:
         cfg["local_broker"].update(host="127.0.0.1", port=mport)
         cfg["broker"].update(host="127.0.0.1", port=mport)
         (TMP / "cfg.json").write_text(json.dumps(cfg))
-        CLOUD.put("PAT-9", "Pedro", "MEDIKIOSK:" + "c0de" * 9)
+        PEDRO = "MEDIKIOSK:" + "c0de" * 9
+        CLOUD.put("PAT-9", "Pedro", PEDRO)
+        c = edge_db.connect(cfg["db_path"])
+        edge_db.remember_patient(c, "PAT-9", "Old name", pa.qr_hash(PEDRO))      # signed in here before
+        c.close()
         env = dict(os.environ, MEDIKIOSK_API_URL=API["url"] + "/api/", MEDIKIOSK_KIOSK_KEY=KEY, PYTHONUNBUFFERED="1")
         env.pop("MEDIKIOSK_BROKER_HOST", None); env.pop("MEDIKIOSK_BROKER_PORT", None)
         logs = {n: open(TMP / f"{n}.log", "w") for n in ("edge", "sync")}
@@ -204,19 +232,27 @@ try:
         procs.append(subprocess.Popen([sys.executable, "edge_service.py", str(TMP / "cfg.json")], cwd=HERE, env=env,
                                       stdout=logs["edge"], stderr=subprocess.STDOUT))
 
-        def count():
+        def name():
             try:
-                c = edge_db.connect(cfg["db_path"]); n = edge_db.patient_count(c); c.close(); return n
+                c = edge_db.connect(cfg["db_path"]); r = edge_db.find_patient_by_hash(c, pa.qr_hash(PEDRO)); c.close()
+                return r and r["display_name"]
             except Exception:
-                return 0
-        # (part 3 wiped the stand-in cloud on purpose, so only Pedro is in it now)
-        check("sync_worker.py downloads the patient list in the background", wait_for(lambda: count() == 1, 30), f"{count()} patients")
+                return None
+        check("sync_worker.py checks the saved patients in the background", wait_for(lambda: name() == "Pedro", 30), str(name()))
 
-        replies = {}
+        replies, ready = {}, threading.Event()
+
+        def on_message(c, u, m):
+            d = json.loads(m.payload)
+            if m.topic.endswith("/edge/status"):
+                if d.get("online"): ready.set()
+            else:
+                replies[d["reqId"]] = d
         cl = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"test-{uuid.uuid4().hex[:6]}")
-        cl.on_message = lambda c, u, m: replies.__setitem__(json.loads(m.payload)["reqId"], json.loads(m.payload))
-        cl.on_connect = lambda c, u, f, rc, p: c.subscribe("medikiosk/K-TEST/auth/res", qos=0)
-        cl.connect("127.0.0.1", mport); cl.loop_start(); time.sleep(4)     # let edge_service load the model and subscribe
+        cl.on_message = on_message
+        cl.on_connect = lambda c, u, f, rc, p: c.subscribe([("medikiosk/K-TEST/auth/res", 0), ("medikiosk/K-TEST/edge/status", 1)])
+        cl.connect("127.0.0.1", mport); cl.loop_start()
+        ready.wait(60); time.sleep(0.5)          # edge_service says "online" once it has loaded the model and subscribed
 
         def ask(code, ts=None):
             rid = uuid.uuid4().hex[:8]
@@ -241,8 +277,12 @@ try:
         cl.publish("medikiosk/K-TEST/auth/remember", json.dumps({"ok": False, "qrToken": LIZA}), qos=1)
         time.sleep(1.5)
         r = ask(LIZA)
-        check("MQTT: a code the cloud refused is refused offline too", r and r.get("reason") == "inactive", str(r))
-        CLOUD.down = False
+        check("MQTT: a code the cloud refused is refused offline too", r and r.get("reason") == "unknown_code", str(r))
+        CLOUD.sign_ins.clear()
+        CLOUD.delete("PAT-9"); CLOUD.down = False
+        check("sync_worker.py sends the sign-ins made while offline once the cloud is back",
+              wait_for(lambda: {"PAT-9", "P-00042"} <= {e["patient_id"] for e in CLOUD.sign_ins.values()}, 30), str(len(CLOUD.sign_ins)))
+        check("sync_worker.py erases a deleted patient once the cloud is back", wait_for(lambda: name() is None, 30), str(name()))
         cl.loop_stop(); cl.disconnect()
         for f in logs.values(): f.close()
         if not all(RESULTS):

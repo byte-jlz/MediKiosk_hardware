@@ -16,9 +16,10 @@ and sent to the backend, but it is NOT published on the local broker the kiosk s
 It also answers QR logins from the kiosk's own patient list (works without internet):
     kiosk screen --medikiosk/K-01/auth/req {reqId, qrToken}--> edge_service.py --> patients_cache
                  <--medikiosk/K-01/auth/res {reqId, ok, patient | reason}--
-(the list is kept up to date by sync_worker.py; see patient_auth.py)
-The kiosk screen asks the CLOUD first when it can; it then tells the edge what the cloud said, so a
-patient who logged in online once also works offline (and a code the cloud refuses stops working here):
+(sync_worker.py erases saved codes that stopped working; see patient_auth.py)
+The kiosk screen asks the PI first. The cloud is asked in the background (or right away for a code the
+Pi doesn't know), and the screen passes its answer on, so a first online login is saved and a code the
+cloud refuses stops working here:
     kiosk screen --medikiosk/K-01/auth/remember {ok, qrToken, patient?}--> edge_service.py --> patients_cache
 
 Run:  python3 edge_service.py [edge_config.json]
@@ -159,8 +160,7 @@ class EdgeService:
 
     def run(self):
         n = edge_db.patient_count(self.conn)
-        log(f"{n} patients on this kiosk for QR login" if n else
-            "no patient list yet - QR logins answer 'not_ready' until sync_worker.py has downloaded it")
+        log(f"{n} patients saved on this kiosk for offline QR login")
         self.client.connect_async(self.b["host"], self.b["port"], keepalive=30)
         self.client.loop_start()
         while not self.stopping.is_set():

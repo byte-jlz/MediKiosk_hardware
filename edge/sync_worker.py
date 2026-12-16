@@ -14,11 +14,11 @@ variables, so the real password never has to be committed to git:
 
 On the Pi the service reads them from /etc/medikiosk/sync.env (see sync.env.example).
 
-It also keeps the kiosk's patient list (for offline QR login) up to date, in a separate thread,
-from the cloud backend's GET /api/kiosk/patients (see patient_auth.py). That needs two more settings:
+It also keeps the patients saved on this kiosk (for offline QR login) correct, in a separate thread,
+with the cloud backend's POST /api/kiosk/patients/check (see patient_auth.py). That needs two more settings:
 
     MEDIKIOSK_API_URL          the backend, e.g. https://medikiosk-backend-h410.onrender.com
-    MEDIKIOSK_KIOSK_KEY        this kiosk's secret key (from the backend team)
+    MEDIKIOSK_KIOSK_KEY        this kiosk's secret key (staff console -> Kiosks -> Create sync key)
 
 Without them the patient sync is off and everything else works as before.
 """
@@ -122,8 +122,8 @@ class SyncWorker:
         if patients.enabled():
             patients.start()
         else:
-            log("patient list sync is OFF (MEDIKIOSK_API_URL / MEDIKIOSK_KIOSK_KEY not set) - "
-                "QR logins use the list already on this kiosk")
+            log("patient check is OFF (MEDIKIOSK_API_URL / MEDIKIOSK_KIOSK_KEY not set) - "
+                "saved patients stay as they are")
         last_purge = 0
         while not self.stop:
             if time.monotonic() - last_purge > 3600:
